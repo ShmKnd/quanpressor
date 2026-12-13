@@ -53,13 +53,13 @@ env:
   SW_TARGET: "Quanpressor"
   SW_SODIUM_DIR: "libs"
   # Sibling clone for projects that include Patina headers
-  # (headerPath "../../../Patina/..."). The published Patina repository is a
-  # public, sanitized snapshot; the local dev checkout may be ahead of it. CI
-  # builds against the pinned public snapshot below, and the plug-ins that use
-  # Patina were verified to compile against it. No token is required because
-  # the repository is public.
-  SW_PATINA_REPO: "https://github.com/ShmKnd/Patina.git"
-  SW_PATINA_REF: "8ad9e700348a0a272107880741aded659e100966"
+  # (headerPath "../../../Patina/..."). The plug-ins are developed against the
+  # RAW dev tree in the private AnalogDSP_kit repository, NOT against the
+  # sanitized public Patina snapshot (which is months older). The dev tree is
+  # cloned as AnalogDSP_kit and a Patina symlink reproduces the local layout.
+  # This needs a token that can read the private repository; store it as the
+  # SW_CROSS_REPO_TOKEN secret (contents: read is enough).
+  SW_PATINA_REPO: "https://github.com/ShmKnd/AnalogDSP_kit.git"
 
 jobs:
   integration-smoke:
@@ -227,14 +227,19 @@ jobs:
           git clone --depth 1 --branch "$SW_JUCE_VERSION" \
             https://github.com/juce-framework/JUCE.git "$SW_JUCE_DIR"
 
-      - name: Clone the Patina snapshot used by CI
+      - name: Clone the dev Patina tree used by the local builds
         if: ${{ env.SW_PATINA_REPO != '' }}
+        env:
+          SW_CROSS_REPO_TOKEN: ${{ secrets.SW_CROSS_REPO_TOKEN }}
         run: |
-          git clone "$SW_PATINA_REPO" Patina
-          if [ -n "${SW_PATINA_REF:-}" ]; then
-            git -C Patina checkout "${SW_PATINA_REF}"
+          if [ -z "${SW_CROSS_REPO_TOKEN:-}" ]; then
+            echo "::error::SW_CROSS_REPO_TOKEN is not set. A full build of a Patina-based plug-in needs read access to the private dev tree (${SW_PATINA_REPO}). Do not substitute the public, sanitized Patina snapshot: it is older than the tree these plug-ins are developed against."
+            exit 1
           fi
-          git -C Patina log -1 --format="Patina snapshot: %H %s"
+          git clone --depth 1 \
+            "https://x-access-token:${SW_CROSS_REPO_TOKEN}@${SW_PATINA_REPO#https://}" AnalogDSP_kit
+          ln -s AnalogDSP_kit Patina
+          git -C AnalogDSP_kit log -1 --format="Patina (dev): %H %s"
 
       - name: Cache Projucer
         id: projucer-cache
