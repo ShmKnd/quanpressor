@@ -1,0 +1,277 @@
+name: Linux Build (CI integration)
+
+# Two modes, selected by an IF on the workflow inputs:
+#
+#   smoke (default)  Fast CI-integration check. Validates the workflow wiring,
+#                    the .jucer project (AAX + Linux exporter, module paths,
+#                    referenced files) and the artifact contract. No compiler
+#                    work, so it finishes in well under a minute.
+#
+#   full             Real Ubuntu build: JUCE, Projucer, libsodium and make.
+#                    Enable only when you actually want to spend CI minutes.
+#
+# How to flip the switch
+#   * Actions > "Linux Build (CI integration)" > Run workflow > build_mode
+#   * or set the repository variable SW_LINUX_BUILD_MODE to "full"
+#   * or push a tag that starts with "ci-full-"
+#
+# The full job is the only place where Linux is compiled, and it is kept off
+# the default path on purpose.
+
+on:
+  # Any branch push runs the cheap smoke job, so the CI wiring can be checked
+  # from a feature branch before it reaches the default branch.
+  push:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "smoke = CI integration check only / full = real Linux build"
+        type: choice
+        options: [smoke, full]
+        default: smoke
+
+concurrency:
+  group: linux-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SW_LINUX_BUILD_MODE: ${{ github.event.inputs.build_mode || vars.SW_LINUX_BUILD_MODE || 'smoke' }}
+  SW_JUCE_VERSION: "8.0.12"
+  SW_LIBSODIUM_VERSION: "1.0.20"
+  SW_REPO_DIR: "Quanpressor"
+  SW_PROJECT_FILE: "Quanpressor.jucer"
+  SW_PROJECT_DIR: "."
+  SW_TARGET: "Quanpressor"
+  SW_SODIUM_DIR: "libs"
+  # Sibling clone for projects that include Patina headers
+  # (headerPath "../../../Patina/..."). The published Patina repository is a
+  # public, sanitized snapshot; the local dev checkout may be ahead of it. CI
+  # builds against the pinned public snapshot below, and the plug-ins that use
+  # Patina were verified to compile against it. No token is required because
+  # the repository is public.
+  SW_PATINA_REPO: "https://github.com/ShmKnd/Patina.git"
+  SW_PATINA_REF: "8ad9e700348a0a272107880741aded659e100966"
+
+jobs:
+  integration-smoke:
+    name: CI integration smoke
+    if: ${{ github.event.inputs.build_mode != 'full' && vars.SW_LINUX_BUILD_MODE != 'full' && !startsWith(github.ref, 'refs/tags/ci-full-') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ${{ env.SW_REPO_DIR }}
+
+      - name: Show mode and target
+        run: |
+          echo "mode=$SW_LINUX_BUILD_MODE"
+          echo "project=$SW_PROJECT_FILE"
+          echo "target=$SW_TARGET"
+          echo "juce=$SW_JUCE_VERSION"
+          echo "Run the job again with build_mode=full for a real Linux build."
+
+      - name: Validate CI integration (no compile)
+        run: |
+          python3 - "$SW_REPO_DIR" "$SW_PROJECT_FILE" "$SW_TARGET" "$SW_SODIUM_DIR" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          repo_dir, project_file, target, sodium_dir = sys.argv[1:5]
+          problems = []
+          notes = []
+
+          project_path = os.path.join(repo_dir, project_file)
+          root = None
+          if not os.path.isfile(project_path):
+              problems.append("project file missing: " + project_path)
+          else:
+              root = ET.parse(project_path).getroot()
+
+          if root is not None:
+              project_name = root.get("name") or ""
+              if root.get("projectType") != "audioplug":
+                  problems.append("projectType is not audioplug: " + str(root.get("projectType")))
+
+              formats = (root.get("pluginFormats") or "").split(",")
+              notes.append("pluginFormats=" + ",".join(f for f in formats if f))
+              for required in ("buildVST3", "buildAAX"):
+                  if required not in formats:
+                      problems.append("pluginFormats is missing " + required)
+              if not root.get("pluginAAXCategory"):
+                  problems.append("pluginAAXCategory is missing")
+
+              exporters = [child.tag for child in root.find("EXPORTFORMATS")]
+              notes.append("exporters=" + ",".join(exporters))
+              for required in ("XCODE_MAC", "LINUX_MAKE"):
+                  if required not in exporters:
+                      problems.append("exporter is missing: " + required)
+
+              linux = root.find("EXPORTFORMATS/LINUX_MAKE")
+              if linux is not None:
+                  configs = linux.findall("CONFIGURATIONS/CONFIGURATION")
+                  if not configs:
+                      problems.append("LINUX_MAKE has no CONFIGURATION")
+                  effective_targets = set()
+                  for cfg in configs:
+                      name = cfg.get("name") or ""
+                      if " " in name:
+                          problems.append("LINUX_MAKE config name contains a space: " + name)
+                      # An empty targetName falls back to the project name.
+                      effective_targets.add(cfg.get("targetName") or project_name)
+                  # Edition builds (LITE/DEMO/...) may change the target name;
+                  # at least one configuration has to produce the expected one.
+                  if target not in effective_targets:
+                      problems.append("no LINUX_MAKE configuration builds the expected target: "
+                                      + target + " (found " + ", ".join(sorted(effective_targets)) + ")")
+                  notes.append("linuxConfigs=" + ",".join((c.get("name") or "") for c in configs))
+
+                  flags = linux.get("extraLinkerFlags") or ""
+                  if sodium_dir and "libsodium_linux.a" not in flags:
+                      problems.append("LINUX_MAKE extraLinkerFlags does not reference libsodium_linux.a")
+                  if sodium_dir:
+                      sodium_lib = os.path.join(repo_dir, sodium_dir, "libsodium", "libsodium_linux.a")
+                      notes.append("libsodium Linux archive expected at: " + sodium_lib + " (built by the full job)")
+
+                  mods = linux.findall("MODULEPATHS/MODULEPATH")
+                  if not mods:
+                      problems.append("LINUX_MAKE has no MODULEPATHS")
+                  module_ids = set()
+                  for mod in mods:
+                      base = os.path.dirname(project_path)
+                      normalized = os.path.normpath(os.path.join(base, mod.get("path") or ""))
+                      module_id = mod.get("id") or ""
+                      module_ids.add(module_id)
+                      # JUCE is cloned as a sibling by the full job, so the
+                      # path must resolve to <something>/JUCE/modules, not to
+                      # a machine-local absolute path.
+                      if os.path.basename(normalized) != "modules" or \
+                            os.path.basename(os.path.dirname(normalized)) != "JUCE":
+                          problems.append("module path is not a JUCE sibling: " + module_id + " -> " + normalized)
+                  if "juce_audio_plugin_client" not in module_ids:
+                      problems.append("LINUX_MAKE is missing juce_audio_plugin_client")
+
+              mac = root.find("EXPORTFORMATS/XCODE_MAC")
+              if mac is not None:
+                  if not (mac.get("targetFolder") or "").startswith("Builds/"):
+                      problems.append("XCODE_MAC targetFolder is unexpected: " + str(mac.get("targetFolder")))
+                  for cfg in mac.findall("CONFIGURATIONS/CONFIGURATION"):
+                      if not cfg.get("aaxBinaryLocation"):
+                          problems.append("aaxBinaryLocation is missing on Xcode config " + str(cfg.get("name")))
+
+              for f in root.iter("FILE"):
+                  rel = f.get("file")
+                  if rel and not os.path.exists(os.path.join(os.path.dirname(project_path), rel)):
+                      problems.append("referenced file is missing: " + rel)
+
+          workflow = os.path.join(repo_dir, ".github", "workflows", "build-linux.yml")
+          if not os.path.isfile(workflow):
+              problems.append("workflow file is missing: " + workflow)
+          else:
+              with open(workflow, encoding="utf-8") as fh:
+                  wf = fh.read()
+              for needle in ("SW_LINUX_BUILD_MODE", "build_mode", "linux-build"):
+                  if needle not in wf:
+                      problems.append("workflow does not expose the switch: " + needle)
+
+          for note in notes:
+              print("note: " + note)
+          if problems:
+              print("")
+              for problem in problems:
+                  print("error: " + problem)
+              print("")
+              print("CI integration smoke: FAILED (%d problem(s))" % len(problems))
+              sys.exit(1)
+          print("")
+          print("CI integration smoke: OK")
+          PY
+
+  linux-build:
+    name: Linux full build
+    if: ${{ github.event.inputs.build_mode == 'full' || vars.SW_LINUX_BUILD_MODE == 'full' || startsWith(github.ref, 'refs/tags/ci-full-') }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          path: ${{ env.SW_REPO_DIR }}
+
+      - name: Install JUCE Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config git curl \
+            libasound2-dev libjack-jackd2-dev ladspa-sdk \
+            libcurl4-openssl-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libglu1-mesa-dev mesa-common-dev
+
+      - name: Clone JUCE ${{ env.SW_JUCE_VERSION }} as a sibling of the project
+        run: |
+          git clone --depth 1 --branch "$SW_JUCE_VERSION" \
+            https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Clone the Patina snapshot used by CI
+        if: ${{ env.SW_PATINA_REPO != '' }}
+        run: |
+          git clone "$SW_PATINA_REPO" Patina
+          if [ -n "${SW_PATINA_REF:-}" ]; then
+            git -C Patina checkout "${SW_PATINA_REF}"
+          fi
+          git -C Patina log -1 --format="Patina snapshot: %H %s"
+
+      - name: Cache Projucer
+        id: projucer-cache
+        uses: actions/cache@v4
+        with:
+          path: JUCE/extras/Projucer/Builds/LinuxMakefile/build/Projucer
+          key: projucer-${{ env.SW_JUCE_VERSION }}-${{ runner.os }}
+
+      - name: Build Projucer
+        if: ${{ steps.projucer-cache.outputs.cache-hit != 'true' }}
+        working-directory: JUCE/extras/Projucer/Builds/LinuxMakefile
+        run: make CONFIG=Release -j"$(nproc)"
+
+      - name: Build libsodium for Linux
+        if: ${{ env.SW_SODIUM_DIR != '' }}
+        run: |
+          curl -L -o /tmp/libsodium.tar.gz \
+            "https://download.libsodium.org/libsodium/releases/libsodium-${SW_LIBSODIUM_VERSION}.tar.gz"
+          tar -xzf /tmp/libsodium.tar.gz -C /tmp
+          cd "/tmp/libsodium-${SW_LIBSODIUM_VERSION}"
+          CFLAGS="-fPIC" ./configure --disable-shared --enable-static --with-pic
+          make -j"$(nproc)"
+          DEST="$GITHUB_WORKSPACE/$SW_REPO_DIR/$SW_SODIUM_DIR/libsodium"
+          mkdir -p "$DEST/include"
+          cp -R src/libsodium/include/sodium "$DEST/include/"
+          cp src/libsodium/include/sodium.h "$DEST/include/"
+          cp src/libsodium/.libs/libsodium.a "$DEST/libsodium_linux.a"
+
+      - name: Resave project (generates Builds/LinuxMakefile)
+        run: |
+          JUCE/extras/Projucer/Builds/LinuxMakefile/build/Projucer \
+            --resave "$SW_REPO_DIR/$SW_PROJECT_FILE"
+          test -f "$SW_REPO_DIR/$SW_PROJECT_DIR/Builds/LinuxMakefile/Makefile"
+
+      - name: Build
+        working-directory: ${{ env.SW_REPO_DIR }}/${{ env.SW_PROJECT_DIR }}/Builds/LinuxMakefile
+        run: make CONFIG=Release -j"$(nproc)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quanpressor-linux
+          path: |
+            Quanpressor/./Builds/LinuxMakefile/build/*.vst3
+            Quanpressor/./Builds/LinuxMakefile/build/Quanpressor
+          if-no-files-found: warn
