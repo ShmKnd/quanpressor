@@ -48,10 +48,14 @@ env:
   SW_PROJECT_DIR: "."
   SW_TARGET: "Quanpressor"
   SW_SODIUM_DIR: "libs"
-  # Optional sibling clone for projects that include Patina headers
-  # (headerPath "../../../Patina/..."). Needs a token with read access when the
-  # Patina repository is private: store it as the SW_CROSS_REPO_TOKEN secret.
+  # Sibling clone for projects that include Patina headers
+  # (headerPath "../../../Patina/..."). The published Patina repository is a
+  # public, sanitized snapshot; the local dev checkout may be ahead of it. CI
+  # builds against the pinned public snapshot below, and the plug-ins that use
+  # Patina were verified to compile against it. No token is required because
+  # the repository is public.
   SW_PATINA_REPO: "https://github.com/ShmKnd/Patina.git"
+  SW_PATINA_REF: "8ad9e700348a0a272107880741aded659e100966"
 
 jobs:
   integration-smoke:
@@ -217,17 +221,14 @@ jobs:
           git clone --depth 1 --branch "$SW_JUCE_VERSION" \
             https://github.com/juce-framework/JUCE.git JUCE
 
-      - name: Clone Patina when the project needs it
+      - name: Clone the Patina snapshot used by CI
         if: ${{ env.SW_PATINA_REPO != '' }}
-        env:
-          SW_CROSS_REPO_TOKEN: ${{ secrets.SW_CROSS_REPO_TOKEN }}
         run: |
-          if [ -n "${SW_CROSS_REPO_TOKEN:-}" ]; then
-            git clone --depth 1 \
-              "https://x-access-token:${SW_CROSS_REPO_TOKEN}@${SW_PATINA_REPO#https://}" Patina
-          else
-            git clone --depth 1 "$SW_PATINA_REPO" Patina
+          git clone "$SW_PATINA_REPO" Patina
+          if [ -n "${SW_PATINA_REF:-}" ]; then
+            git -C Patina checkout "${SW_PATINA_REF}"
           fi
+          git -C Patina log -1 --format="Patina snapshot: %H %s"
 
       - name: Cache Projucer
         id: projucer-cache
